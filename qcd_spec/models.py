@@ -20,6 +20,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 M_CTX = 128
+DROPOUT = 0.0                     # transformer dropout; spec_run --dropout sets it (2026-11-22)
 
 
 def band_mask(T, m, device):
@@ -47,7 +48,7 @@ class CausalTF(nn.Module):
         super().__init__()
         self.m = m
         self.inp, self.pos = nn.Linear(din, d), PosEnc(d)
-        layer = nn.TransformerEncoderLayer(d, heads, 2 * d, dropout=0.0, batch_first=True, norm_first=True)
+        layer = nn.TransformerEncoderLayer(d, heads, 2 * d, dropout=DROPOUT, batch_first=True, norm_first=True)
         self.tf = nn.TransformerEncoder(layer, layers, enable_nested_tensor=False)
         self.out = nn.Linear(d, dout)
 
@@ -89,14 +90,21 @@ def backbone(kind, din, dout, d=64):
 
 class Encoder(nn.Module):
     """out = 'ln': linear projection followed by LayerNorm(k) (default, every run before 2026-11-17);
-    out = 'linear': plain linear output layer (supervisor's suggestion for the k = 100..200 runs)."""
+    out = 'linear': plain linear output layer (supervisor's suggestion for the k = 100..200 runs);
+    out = 'bn': linear output standardised per code dimension with running mean / std (BatchNorm, no affine;
+    added 2026-11-20). Fixes the code scale (no drift) but, unlike LayerNorm, keeps the size of each z_t."""
     def __init__(self, kind, D, k, d=64, out='ln'):
         super().__init__()
         self.net = backbone(kind, D, k, d)
-        self.ln = nn.LayerNorm(k) if out == 'ln' else nn.Identity()
+        self.out = out
+        self.ln = nn.LayerNorm(k) if out == 'ln' else nn.BatchNorm1d(k, affine=False) if out == 'bn' \
+            else nn.Identity()
 
     def forward(self, x):
-        return self.ln(self.net(x))
+        z = self.net(x)
+        if self.out == 'bn':
+            return self.ln(z.transpose(1, 2)).transpose(1, 2)
+        return self.ln(z)
 
 
 class Decoder(nn.Module):

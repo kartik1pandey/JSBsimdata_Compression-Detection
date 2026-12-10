@@ -79,25 +79,34 @@ class Pipe:
         if not self.raw:
             self.f = Encoder(a.enc, D, a.k, g('d', 64), g('enc_out', 'ln')).to(DEV)
             self.g = make_decoder(g('dec', 'conv'), D, a.k).to(DEV)
-            self.opt_fg = torch.optim.Adam(list(self.f.parameters()) + list(self.g.parameters()), a.lr)
+            self.opt_fg = OPT(list(self.f.parameters()) + list(self.g.parameters()), a)
         self.q0, self.q1 = (make_q(g('head', 'gauss'), a.q, self.k, g('d', 64), g('mix', 4), g('rank', 8)).to(DEV)
                             for _ in range(2))
-        self.opt_q = torch.optim.Adam(list(self.q0.parameters()) + list(self.q1.parameters()), a.lr)
+        self.opt_q = OPT(list(self.q0.parameters()) + list(self.q1.parameters()), a)
 
     def enc(self, x):
         return x if self.raw else self.f(x)
 
+    def enc2(self, x0, x1):
+        """--bnmix (2026-11-26): encode both classes in ONE batch, so BatchNorm batch statistics do not depend on
+        the class (with separate batches the encoder can tell the class from the batch statistics, a shortcut
+        that disappears at evaluation, where the running statistics are used)."""
+        if self.raw or not getattr(self.a, 'bnmix', False):
+            return self.enc(x0), self.enc(x1)
+        z = self.f(torch.cat([x0, x1]))
+        return z[:len(x0)], z[len(x0):]
+
     @torch.no_grad()
     def set_floor(self, x0, x1):
         """sigma_min = 1e-2 x per-dimension latent std (raw: std of x), on a fresh two-class batch."""
-        z = torch.cat([self.enc(x0), self.enc(x1)]).reshape(-1, self.k)
+        z = torch.cat(self.enc2(x0, x1)).reshape(-1, self.k)
         s = 1e-2 * z.std(0).clamp_min(1e-3)
         self.q0.sig_min.copy_(s)
         self.q1.sig_min.copy_(s)
 
     def q_step(self, x0, x1):
         with torch.no_grad():
-            z0, z1 = self.enc(x0), self.enc(x1)
+            z0, z1 = self.enc2(x0, x1)
         n = self.k * (z0.shape[1] - 1)
         l0 = -self.q0(z0).sum(1).mean() / n                  # = L0 / (k T): same minimiser, O(1) scale
         l1 = -self.q1(z1).sum(1).mean() / n
@@ -106,6 +115,12 @@ class Pipe:
         gn = torch.nn.utils.clip_grad_norm_(list(self.q0.parameters()) + list(self.q1.parameters()), 1.0)
         self.opt_q.step()
         return float(l0), float(l1), float(gn)
+
+
+def OPT(params, a):
+    """Adam (spec); --wd > 0: AdamW with decoupled weight decay (2026-11-22)."""
+    wd = getattr(a, 'wd', 0.0)
+    return torch.optim.AdamW(params, a.lr, weight_decay=wd) if wd > 0 else torch.optim.Adam(params, a.lr)
 
 
 def dbar(xh, x, s2):
@@ -135,7 +150,8 @@ def train(a, P, s2, log):
             ds, gs = [], []
             for _ in range(it):
                 b0, b1 = batch(x0, rng), batch(x1, rng)
-                d = 0.5 * (dbar(P.g(P.f(b0)), b0, s2) + dbar(P.g(P.f(b1)), b1, s2))
+                z0_, z1_ = P.enc2(b0, b1)
+                d = 0.5 * (dbar(P.g(z0_), b0, s2) + dbar(P.g(z1_), b1, s2))
                 P.opt_fg.zero_grad()
                 d.backward()
                 gn = torch.nn.utils.clip_grad_norm_(list(P.f.parameters()) + list(P.g.parameters()), 1.0)
@@ -145,7 +161,7 @@ def train(a, P, s2, log):
                 TRACE.setdefault('s0_D', []).append(float(d))
             ep_log('s0', ep, D=float(np.mean(ds)), loss=float(np.mean(ds)), gn_fg=float(np.mean(gs)), lr_fg=a.lr)
 
-    def fit_q(stage, epochs, decay=False):
+    def fit_q(stage, epochs, decay=False, lr0=None, keep=None):
         """decay: cosine learning-rate decay to 0 over the stage (the FINAL density fit of every pipeline),
         so q0 and q1 settle instead of bouncing at a constant step size (the LLR is their difference)."""
         n_tot, k_it = epochs * it, 0
@@ -155,7 +171,7 @@ def train(a, P, s2, log):
             for _ in range(it):
                 if decay:
                     for gr in P.opt_q.param_groups:
-                        gr['lr'] = a.lr * 0.5 * (1 + math.cos(math.pi * k_it / n_tot))
+                        gr['lr'] = (lr0 or a.lr) * 0.5 * (1 + math.cos(math.pi * k_it / n_tot))
                     k_it += 1
                 ls.append(P.q_step(batch(x0, rng), batch(x1, rng)))
                 TRACE.setdefault(f'{stage}_L0', []).append(ls[-1][0])
@@ -163,16 +179,29 @@ def train(a, P, s2, log):
             l0m, l1m = float(np.mean([v[0] for v in ls])), float(np.mean([v[1] for v in ls]))
             ep_log(stage, ep, L0=l0m, L1=l1m, Hq=l0m + l1m,
                    gn_q=float(np.mean([v[2] for v in ls])), lr_q=P.opt_q.param_groups[0]['lr'], **monitor(P))
+            if keep is not None:                              # --sel sep in S3: same validation criterion
+                crit = -min(log[-1]['val_J'], log[-1]['val_J0'])
+                if crit < keep[0]:
+                    keep[:] = [crit, ep, {n: {k: v.detach().clone() for k, v in getattr(P, n).state_dict().items()}
+                                          for n in ('f', 'g', 'q0', 'q1')}]  # f too: BatchNorm statistics move in S3
 
-    fit_q('s1', a.e1, decay=P.raw)                            # stage 1 (raw: the whole training)
+    fit_q('s1', a.e1, decay=P.raw)                           # stage 1 (raw: the whole training)
     if P.raw:
         return
-    j_ema = None
+    j_ema = j0_ema = None
+    st = getattr(a, 'stable', False)
+    n2, k2, best = a.e2 * it, 0, None
     for ep in range(a.e2):                                    # stage 2: alternate
         lam = a.lam * min(1.0, (ep + 1) / N_WARM)
         P.set_floor(batch(x0, rng), batch(x1, rng))
-        rec = dict(D=[], T=[], H=[], J=[], loss=[], L0=[], L1=[], gn_fg=[], gn_q=[])
+        rec = dict(D=[], T=[], H=[], J=[], Jraw=[], J1=[], J0=[], loss=[], L0=[], L1=[], gn_fg=[], gn_q=[])
         for _ in range(it):
+            if st:                                            # --stable: cosine decay a.lr -> 0.05 a.lr over S2
+                f_lr = a.lr * (0.05 + 0.95 * 0.5 * (1 + math.cos(math.pi * k2 / n2)))
+                for opt in (P.opt_fg, P.opt_q):
+                    for gr in opt.param_groups:
+                        gr['lr'] = f_lr
+                k2 += 1
             for _ in range(N_INNER):
                 l0v, l1v, gq = P.q_step(batch(x0, rng), batch(x1, rng))
                 rec['gn_q'].append(gq)
@@ -181,7 +210,7 @@ def train(a, P, s2, log):
             b0, b1 = batch(x0, rng), batch(x1, rng)
             for q in (P.q0, P.q1):
                 q.requires_grad_(False)                       # stop-gradient on theta0, theta1 (slide 14)
-            z0, z1 = P.f(b0), P.f(b1)
+            z0, z1 = P.enc2(b0, b1)
             d = 0.5 * (dbar(P.g(z0), b0, s2) + dbar(P.g(z1), b1, s2))
             d_dec = 0.5 * (dbar(P.g(z0.detach()), b0, s2) + dbar(P.g(z1.detach()), b1, s2))
             lq0n, lq1a = P.q0(z0), P.q1(z1)
@@ -189,13 +218,35 @@ def train(a, P, s2, log):
             H = (-lq0n.sum(1).mean() - lq1a.sum(1).mean()) / n
             loss = (1 - lam) * d + ETA * H + lam * d_dec       # decoder always gets the full grad of D
             if a.lam > 0:
-                J = (lq1a - P.q0(z1))[:, T0:].mean()           # per-step drift on D1, t > t0
+                sj = (lq1a - P.q0(z1))[:, T0:]                 # per-step drift on D1, t > t0
+
+                def jmean(x):                                  # per-flight soft cap c tanh(J_j / c), J_j = mean
+                    if getattr(a, 'jcap', 0) > 0:              # drift of flight j (2026-11-20)
+                        return (a.jcap * torch.tanh(x.mean(1) / a.jcap)).mean()
+                    return x.mean()
+                J = jmean(sj)
+                if getattr(a, 'jcap', 0) > 0:
+                    rec['Jraw'].append(float(sj.mean()))
+                if getattr(a, 'jsym', False):                  # --jsym: also the drift on D0, log q0 - log q1 > 0
+                    J0 = jmean((lq0n - P.q1(z0))[:, T0:])      # (Algorithm 1 needs E_D0[s] < 0), J = (J1 + J0)/2
+                    rec['J1'].append(float(J))
+                    rec['J0'].append(float(J0))
+                    J = 0.5 * (J + J0)
                 jv = float(J)
                 j_ema = jv if j_ema is None else (1 - EMA_BETA) * j_ema + EMA_BETA * jv
                 Tterm = -J / max(j_ema, EPS)                   # grad of -log J with an EMA denominator
+                Tval = -math.log(max(jv, EPS))
+                if getattr(a, 'j0term', False):                # --j0term (supervisor, 23/11): T = L1_task + L0_task
+                    J0 = jmean((lq0n - P.q1(z0))[:, T0:])      # = -log max(eps, J1) - log max(eps, J0),
+                    j0v = float(J0)                            # J0 = drift log q0 - log q1 on D0 (own EMA)
+                    j0_ema = j0v if j0_ema is None else (1 - EMA_BETA) * j0_ema + EMA_BETA * j0v
+                    Tterm = Tterm - J0 / max(j0_ema, EPS)
+                    Tval += -math.log(max(j0v, EPS))
+                    rec['J1'].append(jv)
+                    rec['J0'].append(j0v)
                 loss = loss + lam * Tterm
                 rec['J'].append(jv)
-                rec['T'].append(-math.log(max(jv, EPS)))
+                rec['T'].append(Tval)
             # reported combined objective L = (1 - lam) D + lam T + eta H with T = -log max(J, eps) (the value,
             # not the EMA surrogate whose gradient is used above)
             rec['loss'].append((1 - lam) * float(d) + ETA * float(H)
@@ -216,10 +267,34 @@ def train(a, P, s2, log):
                 TRACE.setdefault('s2_J', []).append(jv)
                 TRACE.setdefault('s2_J_ema', []).append(j_ema)
         ep_log('s2', ep, lam=lam, j_ema=j_ema, **{k: float(np.mean(v)) if v else None for k, v in rec.items()},
-               **monitor(P))
+               **monitor(P), lr_fg=P.opt_fg.param_groups[0]['lr'])
+        # --stable: keep the S2 epoch with the lowest validation objective at the full lambda (validation only)
+        # --sel sep: keep the epoch whose WORST separation on validation is best, min(val_J, val_J0):
+        # q1 > q0 on abnormal AND q0 > q1 on normal flights (Algorithm 1 needs the second)
+        crit = (-min(log[-1]['val_J'], log[-1]['val_J0']) if getattr(a, 'sel', 'loss') == 'sep'
+                else log[-1]['val_loss'])
+        if st and ep >= N_WARM - 1 and (best is None or crit < best[0]):
+            best = (crit, ep, {n: {k: v.detach().clone() for k, v in getattr(P, n).state_dict().items()}
+                                              for n in ('f', 'g', 'q0', 'q1')})
+    if best is not None:
+        for n, sd in best[2].items():
+            getattr(P, n).load_state_dict(sd)
+        vv = val_losses(P, s2, a.lam)                        # check: the restored weights give the best value
+        chk = -min(vv['val_J'], vv['val_J0']) if getattr(a, 'sel', 'loss') == 'sep' else vv['val_loss']
+        log.append(dict(stage='s2_best', epoch=best[1], val_loss=best[0], val_loss_restored=chk))
+        print('s2 best epoch', best[1], 'val_loss', round(best[0], 4), 'restored', round(chk, 4), flush=True)
     for gr in P.opt_q.param_groups:
-        gr['lr'] = a.lr
-    fit_q('s3', a.e3, decay=True)
+        gr['lr'] = a.lr * (0.3 if st else 1.0)                # --stable: gentler refit, no jump at the start of S3
+    sep3 = st and best is not None and getattr(a, 'sel', 'loss') == 'sep'
+    keep = [chk, -1, {n: {k: v.detach().clone() for k, v in getattr(P, n).state_dict().items()}
+                      for n in ('f', 'g', 'q0', 'q1')}] if sep3 else None   # epoch -1 = state leaving S2; f, g too (BatchNorm statistics move in S3)
+    fit_q('s3', a.e3, decay=True, lr0=a.lr * (0.3 if st else 1.0), keep=keep)
+    if sep3:
+        for n, sd in keep[2].items():
+            getattr(P, n).load_state_dict(sd)
+        log.append(dict(stage='s3_best', epoch=keep[1], crit=keep[0], crit_restored=-min(
+            *(lambda v: (v['val_J'], v['val_J0']))(val_losses(P, s2, a.lam)))))
+        print('s3 best epoch', keep[1], 'crit', round(keep[0], 4), flush=True)
 
 
 # ------------------------------------------------------------------ evaluation
@@ -269,7 +344,7 @@ def val_losses(P, s2, lam, bs=10):
     mods = [P.q0, P.q1] + ([] if P.raw else [P.f, P.g])
     for mod in mods:
         mod.eval()
-    acc = dict(D=[], L0=[], L1=[], J=[], zs=[])
+    acc = dict(D=[], L0=[], L1=[], J=[], J0=[], zs=[])
     for role in ('val_normal', 'val_abnormal'):
         x = mm(role)
         for i in range(0, len(x), bs):
@@ -280,7 +355,9 @@ def val_losses(P, s2, lam, bs=10):
                 acc['D'].append(float(dbar(P.g(z), xb, s2)))
                 acc['zs'].append(float(z.reshape(-1, P.k).std(0).mean()))
             if role == 'val_normal':
-                acc['L0'].append(float(-P.q0(z).sum(1).mean() / n))
+                l0 = P.q0(z)
+                acc['L0'].append(float(-l0.sum(1).mean() / n))
+                acc['J0'].append(float((l0 - P.q1(z))[:, T0:].mean()))     # drift on val_normal (> 0 wanted)
             else:
                 l1 = P.q1(z)
                 acc['L1'].append(float(-l1.sum(1).mean() / n))
@@ -289,7 +366,10 @@ def val_losses(P, s2, lam, bs=10):
         mod.train()
     o = {f'val_{k}': float(np.mean(v)) for k, v in acc.items() if v and k != 'zs'}
     o['val_H'] = o['val_L0'] + o['val_L1']
-    o['val_T'] = -math.log(max(o['val_J'], EPS))
+    jt = 0.5 * (o['val_J'] + o['val_J0']) if getattr(P, 'jsym', False) else o['val_J']
+    o['val_T'] = -math.log(max(jt, EPS))                   # --jsym: T of the symmetric J, as in training
+    if getattr(P, 'j0term', False):                        # --j0term: T = -log max(eps, J1) - log max(eps, J0)
+        o['val_T'] += -math.log(max(o['val_J0'], EPS))
     o['val_loss'] = (1 - lam) * o.get('val_D', 0.0) + lam * o['val_T'] + ETA * o['val_H']
     if acc['zs']:
         o['z_std'] = float(np.mean(acc['zs']))
@@ -404,14 +484,32 @@ def main():
     ap.add_argument('--head', default='gauss', choices=('gauss', 'mog'), help='q0/q1 output head')
     ap.add_argument('--mix', type=int, default=4, help='mixture components (head mog)')
     ap.add_argument('--rank', type=int, default=8, help='low-rank covariance factor per component (head mog)')
-    ap.add_argument('--enc-out', default='ln', choices=('ln', 'linear'), help='encoder output layer')
+    ap.add_argument('--enc-out', default='ln', choices=('ln', 'linear', 'bn'), help='encoder output layer')
+    ap.add_argument('--jcap', type=float, default=0.0,
+                    help='>0: soft cap per abnormal flight in J, mean_j c tanh(J_j / c) (0 = spec, plain mean)')
+    ap.add_argument('--stable', action='store_true', help='S2 cosine lr decay, best-val S2 epoch kept, '
+                    'S3 refit at 0.3 lr (2026-11-20; tag suffix _st)')
+    ap.add_argument('--bnmix', action='store_true', help='encode normal + abnormal in one batch (BatchNorm '
+                    'statistics class-independent; 2026-11-26; tag _bm)')
+    ap.add_argument('--j0term', action='store_true', help='T = -log max(eps, J1) - log max(eps, J0) (supervisor 23/11; tag _j0)')
+    ap.add_argument('--jsym', action='store_true', help='J = (J on D1 + J on D0) / 2, J on D0 = '
+                    'mean(log q0 - log q1) on normal flights (2026-11-21; tag suffix _js)')
+    ap.add_argument('--dropout', type=float, default=0.0, help='transformer dropout (encoder, q0, q1)')
+    ap.add_argument('--wd', type=float, default=0.0, help='AdamW weight decay (0 = Adam, the spec)')
+    ap.add_argument('--sel', default='loss', choices=('loss', 'sep'), help='S2 epoch kept with --stable: lowest '
+                    'val objective, or best min(val_J, val_J0)')
     ap.add_argument('--d', type=int, default=64, help='hidden width of encoder and q0/q1 backbones')
     a = ap.parse_args()
     tag = (f'raw_q{a.q}_s{a.seed}' if a.pipeline == 'raw'
            else f'cae_e{a.enc}_q{a.q}_k{a.k}_lam{a.lam:g}_s{a.seed}' + ('' if a.dec == 'conv' else f'_d{a.dec}'))
-    tag += ('' if a.head == 'gauss' else f'_hmog{a.mix}r{a.rank}') + ('' if a.enc_out == 'ln' else '_olin') \
-        + ('' if a.d == 64 else f'_w{a.d}')
+    tag += ('' if a.head == 'gauss' else f'_hmog{a.mix}r{a.rank}') + \
+        {'ln': '', 'linear': '_olin', 'bn': '_obn'}[a.enc_out] + ('' if a.d == 64 else f'_w{a.d}') + \
+        (f'_jc{a.jcap:g}' if a.jcap > 0 else '') + ('_st' if a.stable else '') + ('_js' if a.jsym else '') + \
+        ('_j0' if a.j0term else '') + ('_bm' if a.bnmix else '') + (f'_do{a.dropout:g}' if a.dropout else '') + (f'_wd{a.wd:g}' if a.wd else '') + \
+        ('_sep2' if a.sel == 'sep' else '')  # sep2: S2 and S3 selection (sep = S2 only, 2026-11-22 run 1)
     a.tag = tag
+    import models as _M
+    _M.DROPOUT = a.dropout                              # before any model is built
     RES.mkdir(parents=True, exist_ok=True)
     CKPT.mkdir(parents=True, exist_ok=True)
     if (RES / f'{tag}.json').exists():
@@ -431,6 +529,8 @@ def main():
     s2 = sigma2_x()
     D = mm('train_normal').shape[-1]
     P = Pipe(a, D)
+    P.jsym = a.jsym
+    P.j0term = a.j0term
     log = []
     t0 = time.time()
     train(a, P, s2, log)
