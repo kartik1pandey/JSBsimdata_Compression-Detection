@@ -8,6 +8,7 @@
 !/docs/
 !/presentation/
 !/qcd_spec/
+!/demo/
 
 __pycache__/
 *.pyc
@@ -33,3 +34,15 @@ presentation/*.out
 presentation/*.toc
 presentation/*.nav
 presentation/*.snm
+
+# private correspondence, chat screenshots, duplicate server snapshots, live logs
+qcd_spec/docs/email_*/
+*WhatsApp*
+qcd_spec/results/srv_20261127/
+qcd_spec/results/srv_live/
+qcd_spec/results/*_logs/
+# demo media (large) - only the scripts are tracked
+demo/*.mp4
+demo/*.png
+demo/showcase/
+demo/video_build/
