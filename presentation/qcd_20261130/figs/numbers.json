@@ -1,0 +1,132 @@
+{
+ "separation": {
+  "normal_mean": -0.5241445302963257,
+  "abnormal_mean": 12.92313003540039,
+  "normal_frac_below0": 0.9,
+  "abnormal_frac_above0": 0.8857142857142857
+ },
+ "by_fault": {
+  "compressed d = 8 (best)": {
+   "sensor_bias": [
+    100.0,
+    40.5
+   ],
+   "sensor_drift": [
+    60.0,
+    78.5
+   ],
+   "sensor_stuck": [
+    70.0,
+    61.25
+   ],
+   "sensor_noise": [
+    40.0,
+    26.75
+   ],
+   "sensor_spikes": [
+    50.0,
+    28.25
+   ],
+   "pitot_blockage": [
+    90.0,
+    97.75
+   ],
+   "surface_bias": [
+    100.0,
+    27.625
+   ],
+   "surface_stuck": [
+    90.0,
+    52.5
+   ],
+   "surface_loss_of_effectiveness": [
+    10.0,
+    103.5
+   ],
+   "surface_oscillation": [
+    100.0,
+    15.5
+   ],
+   "surface_runaway": [
+    90.0,
+    52.75
+   ],
+   "throttle_thrust_loss": [
+    90.0,
+    20.5
+   ],
+   "throttle_lever_stuck": [
+    100.0,
+    41.5
+   ],
+   "throttle_lever_bias": [
+    100.0,
+    29.125
+   ],
+   "_all": [
+    77.85714285714286
+   ]
+  },
+  "uncompressed": {
+   "sensor_bias": [
+    50.0,
+    13.5
+   ],
+   "sensor_drift": [
+    30.0,
+    110.75
+   ],
+   "sensor_stuck": [
+    70.0,
+    50.0
+   ],
+   "sensor_noise": [
+    50.0,
+    136.0
+   ],
+   "sensor_spikes": [
+    30.0,
+    70.5
+   ],
+   "pitot_blockage": [
+    90.0,
+    109.25
+   ],
+   "surface_bias": [
+    90.0,
+    13.75
+   ],
+   "surface_stuck": [
+    80.0,
+    33.75
+   ],
+   "surface_loss_of_effectiveness": [
+    30.0,
+    85.25
+   ],
+   "surface_oscillation": [
+    90.0,
+    13.75
+   ],
+   "surface_runaway": [
+    90.0,
+    30.75
+   ],
+   "throttle_thrust_loss": [
+    100.0,
+    6.75
+   ],
+   "throttle_lever_stuck": [
+    90.0,
+    52.5
+   ],
+   "throttle_lever_bias": [
+    100.0,
+    17.0
+   ],
+   "_all": [
+    70.71428571428572
+   ]
+  }
+ }
+}

@@ -1,0 +1,596 @@
+% Task-aware compression for quickest fault detection -- presentation (2026-11-30)
+% Build:  pdflatex main.tex  (twice)    Figures: ../figures, ./figs (make_slide_figs.py), ../demo (make_demo_anim.py)
+\documentclass[aspectratio=169,11pt]{beamer}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb,bm}
+\usepackage{booktabs}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit,calc}
+\usepackage{xcolor}
+\graphicspath{{figs/}{../figures/final_server/}{../figures/final_ft/}{../figures/email/}{../figures/dashboard/}{../demo/}{../figures/live/}}
+
+% ---------- look ----------
+\definecolor{ink}{HTML}{0F172A}
+\definecolor{sky}{HTML}{1D4ED8}
+\definecolor{dawn}{HTML}{EA580C}
+\definecolor{okg}{HTML}{047857}
+\definecolor{bad}{HTML}{B91C1C}
+\definecolor{mist}{HTML}{EEF2FF}
+\usetheme{default}
+\usecolortheme{default}
+\setbeamercolor{frametitle}{fg=ink}
+\setbeamercolor{title}{fg=white}
+\setbeamercolor{structure}{fg=sky}
+\setbeamercolor{normal text}{fg=ink}
+\setbeamercolor{block title}{bg=sky,fg=white}
+\setbeamercolor{block body}{bg=mist}
+\setbeamercolor{block title alerted}{bg=bad,fg=white}
+\setbeamercolor{block body alerted}{bg=red!6}
+\setbeamercolor{block title example}{bg=okg,fg=white}
+\setbeamercolor{block body example}{bg=green!6}
+\setbeamerfont{frametitle}{size=\Large,series=\bfseries}
+\setbeamertemplate{navigation symbols}{}
+\setbeamertemplate{itemize items}[circle]
+\setbeamertemplate{blocks}[rounded][shadow=false]
+\setbeamertemplate{footline}{\hfill\textcolor{gray}{\scriptsize\insertframenumber\,/\,\inserttotalframenumber}\hspace*{4mm}\vspace*{2mm}}
+\setbeamertemplate{frametitle}{\vspace*{3mm}\insertframetitle\par\vspace*{-1mm}}
+\AtBeginSection{\begingroup\setbeamercolor{background canvas}{bg=ink}\setbeamertemplate{footline}{}
+  \begin{frame}\centering\vfill{\color{white}\Huge\bfseries\insertsectionhead}\par\vspace{3mm}
+  {\color{white!70}\large Part \thesection}\vfill\end{frame}\endgroup}
+
+\tikzset{box/.style={draw=none,fill=#1!15,rounded corners=4pt,minimum height=11mm,minimum width=22mm,align=center,font=\small},
+ box/.default=sky, ar/.style={-{Stealth[length=2.5mm]},thick},
+ st/.style={rounded corners=4pt,minimum height=16mm,align=center,font=\small,text width=#1},st/.default=27mm}
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\pill}[2]{\tikz[baseline=(t.base)]\node[fill=#1,text=white,rounded corners=2pt,inner sep=2pt,font=\scriptsize\bfseries](t){#2};}
+
+\title{Task-Aware Compression of Flight Telemetry\\for Quickest Fault Detection}
+\subtitle{Problem, method, loss function, results and a replay demo}
+\date{30 November 2026}
+
+\begin{document}
+
+% ---------------------------------------------------------------- title
+{\setbeamercolor{background canvas}{bg=ink}\setbeamertemplate{footline}{}
+\begin{frame}
+\vfill
+{\color{white}\huge\bfseries Task-Aware Compression of Flight Telemetry\par\vspace{1mm}for Quickest Fault Detection\par}
+\vspace{5mm}
+{\color{white!75}\large Compress 297 sensor channels to 8 numbers per step\\ and still catch the fault -- faster than without compression\par}
+\vspace{8mm}
+{\color{white!60}30 November 2026 \quad$\cdot$\quad B747 cruise simulation (JSBSim)\par}
+\vfill
+\end{frame}}
+
+\begin{frame}{The result in one slide}
+\begin{columns}[T]
+\column{.44\textwidth}
+\begin{tikzpicture}
+\node[fill=sky,text=white,rounded corners=4pt,minimum width=5.6cm,minimum height=1.6cm,align=center] (a)
+ {{\fontsize{30}{30}\selectfont\bfseries 77.9\,\%}\\[1mm]\small faults detected, $d=8$ code};
+\node[fill=gray!70,text=white,rounded corners=4pt,minimum width=5.6cm,minimum height=1.6cm,align=center,below=3mm of a] (b)
+ {{\fontsize{30}{30}\selectfont\bfseries 70.7\,\%}\\[1mm]\small uncompressed, all 297 channels};
+\node[fill=okg,text=white,rounded corners=4pt,minimum width=5.6cm,minimum height=1.2cm,align=center,below=3mm of b]
+ {\bfseries 37$\times$ fewer numbers per step};
+\end{tikzpicture}
+\column{.54\textwidth}
+\begin{itemize}\setlength\itemsep{2mm}
+\item Encoder squeezes each time step of telemetry into a \textbf{code of $d=8$} numbers.
+\item Two density models $q_0$ (normal) and $q_1$ (faulty) score the code; a \textbf{CUSUM} raises the alarm.
+\item Trained with a \textbf{task-aware loss}: reconstruction + separation of normal and faulty.
+\item Threshold calibrated for a \textbf{5\,\% false-alarm} budget (Algorithms 1--4).
+\item Best model: detection 77.9\,\% [70.1, 84.4], median delay 41\,s, test false alarms 6.4\,\%.
+\end{itemize}
+\end{columns}
+\vfill{\scriptsize\color{gray} One trained model per setting (seed 0); 140 test fault flights, 140 test normal flights. Brackets: 95\,\% Clopper--Pearson.}
+\end{frame}
+
+\begin{frame}{Outline}
+\begin{columns}[T]
+\column{.5\textwidth}
+\begin{enumerate}\setlength\itemsep{3mm}
+\item \textbf{Problem} -- quickest change detection on compressed data
+\item \textbf{Data} -- simulated B747 cruise flights with 14 fault types
+\item \textbf{Method} -- encoder, decoder, $q_0$/$q_1$, CUSUM
+\item \textbf{Loss function} -- what each term does and how we train
+\end{enumerate}
+\column{.5\textwidth}
+\begin{enumerate}\setcounter{enumi}{4}\setlength\itemsep{3mm}
+\item \textbf{What went wrong and the fixes} -- fine-tune, BatchNorm shortcut
+\item \textbf{Results} -- training curves, $\lambda$ trends, per-fault detection
+\item \textbf{Demo} -- replaying real test flights (plots and FlightGear)
+\item \textbf{Limits, next steps, how to reproduce}
+\end{enumerate}
+\end{columns}
+\end{frame}
+
+% ================================================================ PROBLEM
+\section{Problem}
+
+\begin{frame}{Why compress, and why ``task-aware''}
+\begin{columns}[T]
+\column{.5\textwidth}
+\begin{block}{Setting}
+\begin{itemize}
+\item An aircraft logs \textbf{297 channels at 4\,Hz} (attitude, rates, air data, engines, control surfaces, sensors).
+\item Storing or sending everything is expensive (data link, storage, on-board compute).
+\item We want a \textbf{small code} $z_t\in\mathbb{R}^d$ per step, $d \ll 297$.
+\end{itemize}
+\end{block}
+\column{.5\textwidth}
+\begin{alertblock}{The catch}
+A code that is good for \emph{reconstruction} (small MSE) can throw away exactly the small deviations that reveal a fault.
+\end{alertblock}
+\vspace{2mm}
+\begin{exampleblock}{Task-aware compression}
+Train the compressor for \textbf{both} goals at once: reconstruct the data \emph{and} keep normal and faulty flights apart. A weight $\lambda\in[0,1]$ sets the trade-off.
+\end{exampleblock}
+\end{columns}
+\end{frame}
+
+\begin{frame}{Problem statement: quickest change detection (QCD)}
+\begin{columns}[c]
+\column{.55\textwidth}
+\begin{itemize}\setlength\itemsep{2mm}
+\item Observations $X_1, X_2, \dots$ (one flight, 4\,Hz).
+\item Up to an unknown \textbf{change point} $\nu$ the aircraft is normal; from $\nu$ on a fault is active.
+\item Compressed stream $z_t = f_\phi(X_{1:t})$; we only see $z$.
+\item A detector is a \textbf{stopping time} $\tau$: the step at which we raise the alarm.
+\end{itemize}
+\vspace{2mm}
+\begin{block}{Goal}
+\vspace{-2mm}
+\[\min\; \E\big[\tau-\nu \,\big|\, \tau\ge\nu\big] \quad\text{s.t.}\quad P_\infty(\text{alarm in a normal flight}) \le \alpha = 0.05\]
+\vspace{-5mm}
+\end{block}
+\column{.43\textwidth}
+\begin{tikzpicture}[x=.55cm,y=.9cm]
+\draw[->] (0,0) -- (9.5,0) node[right]{\small $t$};
+\draw[->] (0,0) -- (0,3.3) node[above]{\small $W_t$};
+\fill[orange!15] (4,0) rectangle (9.3,3.1);
+\draw[dashed,bad,thick] (0,2.2) -- (9.3,2.2) node[above left,font=\scriptsize]{threshold $h$};
+\draw[okg,very thick] (0,.05) -- (1,.2) -- (1.5,0) -- (2.5,.25) -- (3,.05) -- (4,.1) -- (5,.7) -- (6,1.4) -- (6.8,2.2) -- (7.5,2.8);
+\draw[dawn,thick] (4,0) -- (4,3.1) node[above,font=\scriptsize]{fault $\nu$};
+\draw[bad,thick] (6.8,0) -- (6.8,3.1) node[above,font=\scriptsize]{alarm $\tau$};
+\draw[<->] (4,-.35) -- node[below,font=\scriptsize]{delay $\tau-\nu$} (6.8,-.35);
+\end{tikzpicture}
+\end{columns}
+\end{frame}
+
+% ================================================================ DATA
+\section{Data}
+
+\begin{frame}{Dataset: simulated B747 cruise flights (JSBSim)}
+\begin{columns}[T]
+\column{.5\textwidth}
+\small
+\begin{itemize}\setlength\itemsep{1mm}
+\item 1\,960 flights, each window \textbf{300\,s at 4\,Hz} = 1\,200 steps, \textbf{297 features} (constant channels dropped, $z$-scored on train normals).
+\item Variety: random cruise altitude, Mach, heading, turns, step climbs, wind, \textbf{turbulence}, weight, fuel, autopilot gains.
+\item \textbf{Sensor noise} on the sensed channels; the autopilot flies on the sensed values (in the loop).
+\end{itemize}
+\vspace{1mm}
+\footnotesize
+\begin{tabular}{lrrr}\toprule
+split & train & val & test\\\midrule
+normal & 560 & 140 & 140\\
+abnormal (fault from $t=0$) & 560 & 140 & 140\\
+change (fault starts at $\nu$) & -- & 140 & 140\\\bottomrule
+\end{tabular}
+\column{.48\textwidth}
+\textbf{14 fault types} (equal counts in every split)\par\vspace{1mm}
+\small
+\pill{sky}{observation / sensor} sensor bias, drift, stuck, noise, spikes, pitot blockage\par\vspace{2mm}
+\pill{dawn}{control surface} bias, stuck, loss of effectiveness, oscillation, runaway (elevator / aileron / rudder)\par\vspace{2mm}
+\pill{okg}{throttle / engine} thrust loss, lever stuck, lever bias\par\vspace{3mm}
+Change point $\nu$ uniform in steps 100--800 (25--200\,s). Severity is random per flight, so some faults are tiny.
+\end{columns}
+\end{frame}
+
+\begin{frame}{What the data looks like (our 4-panel dashboard)}
+\centering
+\includegraphics[height=.8\textheight]{viewer_C105.png}
+\end{frame}
+
+% ================================================================ METHOD
+\section{Method}
+
+\begin{frame}{Pipeline}
+\centering
+\resizebox{\linewidth}{!}{\begin{tikzpicture}[node distance=7mm and 9mm]
+\node[box=gray] (x) {telemetry\\$X_t\in\mathbb{R}^{297}$};
+\node[box,right=of x] (f) {\textbf{encoder} $f_\phi$\\transformer};
+\node[box=okg,right=of f] (z) {\textbf{code}\\$z_t\in\mathbb{R}^{d}$\\$d=8$ or $64$};
+\node[box=gray,above right=4mm and 9mm of z] (g) {\textbf{decoder} $g_\psi$\\$\hat X_t$ (MSE)};
+\node[box=dawn,below right=4mm and 9mm of z,minimum width=30mm] (q) {$q_0(z_t\mid z_{<t})$, $q_1(z_t\mid z_{<t})$\\causal transformer,\\mixture of 4 Gaussians};
+\node[box=bad,right=of q] (c) {\textbf{CUSUM}\\$W_t\ge h$ $\Rightarrow$ alarm};
+\draw[ar] (x) -- (f); \draw[ar] (f) -- (z); \draw[ar] (z) |- (g); \draw[ar] (z) |- (q); \draw[ar] (q) -- node[above,font=\scriptsize]{$s_t$} (c);
+\end{tikzpicture}}
+\vspace{2mm}
+\begin{columns}[T]
+\column{.48\textwidth}
+\begin{block}{Score (log-likelihood ratio)}
+\vspace{-2mm}
+\[s_t = \log q_1(z_t\mid z_{<t}) - \log q_0(z_t\mid z_{<t})\]
+\vspace{-6mm}
+\end{block}
+\column{.48\textwidth}
+\begin{block}{CUSUM}
+\vspace{-2mm}
+{\small\[W_t = \max(0,W_{t-1}+s_t),\;\; \tau=\min\{t: W_t\ge h\}\]}
+\vspace{-6mm}
+\end{block}
+\end{columns}
+\end{frame}
+
+\begin{frame}{Why this detector works -- and what it needs}
+\begin{columns}[T]
+\column{.55\textwidth}
+\begin{itemize}\setlength\itemsep{2mm}
+\item CUSUM with the true likelihood ratio is the optimal QCD rule (Lorden / Page).
+\item In normal flight the drift of $W_t$ is $\E_0[s_t] = -\mathrm{KL}(q_0\|q_1) < 0$: it stays near 0.
+\item After the fault the drift is $\E_1[s_t] = \mathrm{KL}(q_1\|q_0) > 0$: it climbs to $h$.
+\item Delay $\approx h / \mathrm{KL}$: \textbf{larger separation in the code = faster detection}.
+\end{itemize}
+\column{.42\textwidth}
+\begin{alertblock}{Two conditions to check}
+\[\E_0[s_t] < 0 \qquad\text{and}\qquad \E_1[s_t] > 0\]
+The first one is \textbf{Algorithm 1}: mean score on validation normal flights must be negative. Without it, $W_t$ drifts up in normal flights.
+\end{alertblock}
+\end{columns}
+\end{frame}
+
+% ================================================================ LOSS
+\section{Loss function}
+
+\begin{frame}{Training loss}
+\vspace{-1mm}
+\[\boxed{\;\mathcal{L}_\lambda(\phi,\psi) = (1-\lambda)\,\mathcal{L}_{\text{rec}} + \lambda\,\big(\mathcal{L}^1_{\text{task}} + \mathcal{L}^0_{\text{task}}\big) + \eta\,H\;}\qquad \eta = 0.1\]
+\vspace{-2mm}
+\begin{columns}[T]
+\column{.5\textwidth}
+\small
+\begin{block}{Reconstruction}
+\vspace{-2mm}
+\[\mathcal{L}_{\text{rec}}=\sum_{c\in\{0,1\}}\frac{1}{n_cT}\sum_i\sum_t\big\|X^c_t(i)-g_\psi(f_\phi(X^c_{1:t}(i)))\big\|^2\]
+\vspace{-5mm}
+\end{block}
+\begin{block}{Entropy / rate term}
+\vspace{-2mm}
+\[H = \frac{\mathcal{L}(\theta_0)+\mathcal{L}(\theta_1)}{dT}\quad\text{(NLL of the code)}\]
+\vspace{-5mm}
+\end{block}
+\column{.5\textwidth}
+\small
+\begin{block}{Task terms (separation)}
+\vspace{-3mm}
+\begin{align*}
+\hat J_1 &= \tfrac{1}{n_1T}\textstyle\sum_{i,t}\big(\log q_1 - \log q_0\big)(z^1_t(i)) &&\text{abnormal}\\
+\hat J_0 &= \tfrac{1}{n_0T}\textstyle\sum_{i,t}\big(\log q_0 - \log q_1\big)(z^0_t(i)) &&\text{normal}\\
+\mathcal{L}^c_{\text{task}} &= -\log\max(\epsilon,\hat J_c)
+\end{align*}
+\vspace{-6mm}
+\end{block}
+$\hat J_1>0 \Leftrightarrow \E_1[s]>0$; \ $\hat J_0>0 \Leftrightarrow \E_0[s]<0$.
+\end{columns}
+\vspace{1mm}
+{\scriptsize\color{gray} The supervisor's slide writes $\hat J_0$ with $\log q_1/q_0$ and the two task terms as a product; we use the sign above (so that $\hat J_0>0$ means $\E_0[s]<0$) and the sum. ``Our loss'' = the same without $\mathcal{L}^0_{\text{task}}$.}
+\end{frame}
+
+\begin{frame}{How each term pushes the code}
+\begin{columns}[T]
+\column{.32\textwidth}
+\begin{block}{$(1-\lambda)\,\mathcal{L}_{\text{rec}}$}
+Keep enough information to rebuild all 297 channels. $\lambda=0$: a plain autoencoder.
+\end{block}
+\column{.32\textwidth}
+\begin{block}{$\lambda\,\mathcal{L}^{0,1}_{\text{task}}$}
+Pull normal and faulty codes apart \emph{in both directions}. $-\log$ gives large gradients while $\hat J$ is small and flattens once separated. $\lambda=1$: detection only.
+\end{block}
+\column{.32\textwidth}
+\begin{block}{$\eta H$}
+Keep the code predictable for $q_0,q_1$ (low NLL per dimension), so the density models stay honest.
+\end{block}
+\end{columns}
+\vspace{4mm}
+\begin{exampleblock}{Implementation details that matter}
+\small
+\begin{itemize}
+\item Gradient of $-\log\hat J$ uses a stable surrogate $-\hat J/\max(\text{EMA}(\hat J),\epsilon)$ (one EMA per term); per-flight $\hat J$ capped at 5.
+\item The value $\mathcal{L}$ is checked numerically against the formula (\texttt{verify\_loss.py}, all pass).
+\end{itemize}
+\end{exampleblock}
+\end{frame}
+
+\begin{frame}{Training schedule}
+\centering
+\begin{tikzpicture}
+\node[st,fill=gray!20] (s0) {\textbf{S0} (10 ep)\\autoencoder\\$f,g$ on MSE};
+\node[st,fill=green!20,right=3mm of s0] (s1) {\textbf{S1} (10 ep)\\fit $q_0,q_1$\\NLL, $f$ frozen};
+\node[st=45mm,fill=orange!20,right=3mm of s1] (s2) {\textbf{S2} (30 ep) joint\\3 steps $q_0,q_1$ (NLL) : 1 step $f,g$ ($\mathcal{L}_\lambda$)\\$\lambda$ ramps up over 5 epochs};
+\node[st,fill=blue!15,right=3mm of s2] (s3) {\textbf{S3} (10 ep)\\refit $q_0,q_1$\\$f$ frozen};
+\end{tikzpicture}
+\vspace{5mm}
+\begin{columns}[T]
+\column{.5\textwidth}
+\begin{block}{Recipe (``stable'')}
+\small AdamW, cosine learning rate, dropout 0.1, weight decay 0.01. Keep the epoch with the best validation separation $\min(\hat J_1,\hat J_0)$. Batches of 8 normal + 8 faulty flights.
+\end{block}
+\column{.46\textwidth}
+\begin{block}{Then: calibration (no training)}
+\small Algorithm 1: check $\E_0[s]<0$. Algorithm 2: choose $h$ on 140 validation normals for $\alpha=0.05$ (binary search). Algorithms 3--4: false alarms on held-out normals, detection rate and delay on test change flights.
+\end{block}
+\end{columns}
+\end{frame}
+
+% ================================================================ FIXES
+\section{What went wrong, and the fixes}
+
+\begin{frame}{Problem 1: normal flights scored positive}
+\begin{columns}[c]
+\column{.55\textwidth}
+\includegraphics[width=\linewidth]{E2_whats_wrong.png}
+\column{.43\textwidth}
+\begin{alertblock}{Observation}
+With only $\mathcal{L}^1_{\text{task}}$, the earlier models failed Algorithm 1 in \textbf{11 of 12} settings: mean $s$ on normal flights was $+0.03$ to $+3.50$.
+\end{alertblock}
+\small Nothing in the loss asked for $\E_0[s]<0$. The CUSUM then drifts up in normal flights, the calibrated $h$ becomes huge and detection drops (16--39\,\%).
+\end{columns}
+\end{frame}
+
+\begin{frame}{Fix 1: fine-tune $q_0,q_1$ with the encoder frozen}
+\small
+\begin{columns}[T]
+\column{.55\textwidth}
+Encoder and decoder fixed (MSE unchanged). Retrain only $q_0,q_1$ for 10 epochs on the same training data:
+\begin{align*}\mathcal{L}_q &= \text{NLL}(q_0) + \text{NLL}(q_1)\\ &+ \beta\Big[\textstyle\sum_{\text{normal}}\mathrm{relu}(m+\bar s_i) + \sum_{\text{faulty}}\mathrm{relu}(m-\bar s_i)\Big]\end{align*}
+$\bar s_i$ = mean score of flight $i$, margin $m=0.5$, $\beta=1$.
+\column{.42\textwidth}
+\begin{exampleblock}{Effect}
+Every fine-tuned model passes Algorithm 1 except one (LayerNorm variant); detection rises in 26 of 28 completed runs (last epoch).
+\end{exampleblock}
+\end{columns}
+\vspace{1mm}
+\centering\includegraphics[width=\linewidth,height=.52\textheight,keepaspectratio]{E6_q_finetune_d8_lam0.5.png}
+\end{frame}
+
+\begin{frame}{Problem 2: a BatchNorm shortcut -- and Fix 2}
+\begin{columns}[T]
+\column{.52\textwidth}
+\begin{alertblock}{What happened}
+Normal and faulty batches were encoded \emph{separately}. BatchNorm normalises with the batch's own statistics, so in training the code ``knew'' the class from the batch. The new $\hat J_0$ term exploited this.
+\end{alertblock}
+\footnotesize\setlength\tabcolsep{3pt}
+\begin{tabular}{lcc}\toprule
+mean $s$, val normals & train mode & eval mode\\\midrule
+before fix & $-3.7$ & \textcolor{bad}{$+2.3$}\\
+after fix (\texttt{--bnmix}) & $-0.58$ & \textcolor{okg}{$-0.85$}\\\bottomrule
+\end{tabular}
+\column{.45\textwidth}
+\begin{exampleblock}{Fix: encode one mixed batch}
+Concatenate the 8 normal and 8 faulty flights, encode them together, split the codes afterwards. Training and evaluation now see the same statistics (checked with \texttt{bn\_check.py}).
+\end{exampleblock}
+\vspace{2mm}
+\small Lesson: a separation loss will find any leak of the label -- check train-mode vs eval-mode scores.
+\end{columns}
+\end{frame}
+
+% ================================================================ RESULTS
+\section{Results}
+
+\begin{frame}{Training: the combined loss decreases}
+\centering
+\includegraphics[width=.97\linewidth]{fig_training.png}\par
+\small $d=8$, $\lambda=0.8$, supervisor loss + BatchNorm fix. S0 autoencoder, S1 fit $q$, S2 joint training, S3 refit $q$. Training objective falls steadily in S2; validation follows (one early spike while $\hat J_1$ is still below $\epsilon$). Both separations end above 0.
+\end{frame}
+
+\begin{frame}{Trade-off over $\lambda$: supervisor loss + BatchNorm fix}
+\centering
+\includegraphics[width=\linewidth]{G2_lambda.png}\par
+\small \textbf{MSE rises monotonically with $\lambda$ for $d=8$} (0.134 $\to$ 0.367), as it should: more weight on detection, less on reconstruction. For $d=64$ one small dip (0.078 $\to$ 0.067 at $\lambda=0.25$).
+Detection after fine-tune: 57--78\,\% ($d=8$), above the uncompressed 70.7\,\% at $\lambda=0.8$; not monotonic in $\lambda$.
+\end{frame}
+
+\begin{frame}{Same plot for our loss (only $\mathcal{L}^1_{\text{task}}$) + BatchNorm fix}
+\centering
+\includegraphics[width=\linewidth]{G1_lambda.png}\par
+\small MSE again monotonic in $\lambda$ (d = 8: 0.139 $\to$ 0.326; d = 64: 0.060 $\to$ 0.117). Detection 34--54\,\% after fine-tune: clearly below the supervisor loss. Adding $\mathcal{L}^0_{\text{task}}$ is what lifts detection.
+\end{frame}
+
+\begin{frame}{All versions at a glance ($d=8$, $\alpha=0.05$, after $q$ fine-tune)}
+\begin{columns}[c]
+\column{.55\textwidth}
+\small
+\begin{tabular}{@{}lccc@{}}\toprule
+version & Alg.\,1 & best DR & med.\ delay\\\midrule
+earlier, no fixes & 1/12 & 38.6\,\%$^\dagger$ & 55.6\,s\\
+our loss + BN fix & all & 52.1\,\% & 52.0\,s\\
+\textbf{supervisor loss + BN fix} & \textbf{all} & \textbf{77.9\,\%} & \textbf{41.0\,s}\\
+supervisor + LayerNorm & 9/10$^\ddagger$ & 66.4\,\% & 44.0\,s\\
+uncompressed (297) & pass & 70.7\,\% & 39.5\,s\\\bottomrule
+\end{tabular}\par\vspace{1mm}
+{\scriptsize $^\dagger$ before fine-tune, fails Alg.\,1. $^\ddagger$ after fine-tune. Detection-rate CIs are about $\pm 8$ points.}
+\vspace{2mm}
+\begin{block}{Fastest alarms}
+$d=8$, $\lambda=0.25$ before fine-tune: 54.3\,\% detected with a \textbf{median delay of 7.1\,s}.
+\end{block}
+\column{.43\textwidth}
+\includegraphics[width=\linewidth]{fig_groups.png}
+\end{columns}
+\end{frame}
+
+\begin{frame}{Does the score do what the theory asks? Yes}
+\begin{columns}[c]
+\column{.55\textwidth}
+\includegraphics[width=\linewidth]{fig_separation.png}
+\column{.43\textwidth}
+Best model, held-out \textbf{test} flights:
+\begin{itemize}\setlength\itemsep{2mm}
+\item normal flights: mean $\bar s = -0.52$, \textbf{90\,\%} of flights below 0 $\Rightarrow \E_0[s]<0$
+\item faulty flights: mean $\bar s = +12.9$, \textbf{89\,\%} of flights above 0 $\Rightarrow \E_1[s]>0$
+\end{itemize}
+\vspace{2mm}
+So the CUSUM stays low in normal flight and climbs after a fault.
+\end{columns}
+\end{frame}
+
+\begin{frame}{Which faults are caught (best model vs uncompressed)}
+\centering
+\includegraphics[width=.95\linewidth]{fig_by_fault.png}\par
+\small Compressed $d=8$ is equal or better on 11 of 14 types (sensor bias 100 vs 50\,\%). Hard case for both: \textbf{surface loss of effectiveness} (10\,\% / 30\,\%) -- the autopilot compensates, so the aircraft barely changes.
+\end{frame}
+
+% ================================================================ DEMO
+\section{Demo: replaying real test flights}
+
+\begin{frame}{Replay 1: elevator oscillation -- alarm 9\,s after the fault}
+\centering
+\includegraphics[height=.84\textheight]{replay_PC1874_final.png}
+\end{frame}
+
+\begin{frame}{Replay 2 and 3: a sensor fault and a normal flight}
+\begin{columns}[T]
+\column{.5\textwidth}\centering
+\includegraphics[width=\linewidth]{replay_PC1691_final.png}\par
+\small pitch sensor bias: the reading drops about 2.5$^{\circ}$, alarm 17\,s after the fault
+\column{.5\textwidth}\centering
+\includegraphics[width=\linewidth]{replay_PN0829_final.png}\par
+\small normal flight: score stays below 0, no alarm
+\end{columns}
+\vspace{2mm}
+\small Videos: \texttt{demo/replay\_*.mp4}; full demo: \texttt{demo/demo\_video.mp4}.
+\end{frame}
+
+\begin{frame}[fragile]{3-D replay in FlightGear}
+\begin{columns}[T]
+\column{.52\textwidth}
+\small
+\begin{itemize}\setlength\itemsep{1.5mm}
+\item \texttt{demo/fg\_replay.py} starts FlightGear with \texttt{--fdm=null} and drives the aircraft from the \textbf{logged JSBSim state} of a test flight (position, roll, pitch, heading, 20 updates/s).
+\item On screen: CUSUM value every 3\,s, a yellow ``FAULT STARTS'' message at $\nu$, a red ``ALARM'' message at $\tau$ with the delay.
+\item Uses the same saved scores and threshold as the plots: nothing is recomputed.
+\end{itemize}
+\column{.46\textwidth}
+\begin{block}{Run it}
+\scriptsize
+\begin{verbatim}
+cd demo
+py fg_replay.py PC1874          # fault
+py fg_replay.py PN0829          # normal
+py fg_replay.py PC1874 --speed 4
+   --aircraft 747-8i  (if installed)
+\end{verbatim}
+\end{block}
+\scriptsize Default model is the Cessna (the standard install has no airliner); the 747 can be added from the FlightGear launcher. The track is moved to SW Iceland, where scenery is cached (JSBSim flies near 0$^\circ$N 0$^\circ$E).
+\end{columns}
+\end{frame}
+
+% ================================================================ END
+\begin{frame}{The autopilot cycle: why a stuck sensor causes porpoising}
+\centering
+\includegraphics[width=\linewidth,height=.47\textheight,keepaspectratio,trim=0 0 0 18,clip]{fig_autopilot_loop.png}\par\vspace{-1mm}
+\begin{columns}[T]
+\column{.5\textwidth}
+\footnotesize
+\begin{itemize}\setlength\itemsep{1mm}
+\item Normal: altitude error $\to$ vertical-speed command $\to$ PI on (command $-$ \emph{measured} VS) $\to$ pitch command $\to$ elevator. The VS reading is the loop's damping.
+\item Fault at 124\,s: the VS reading sticks near 0\,ft/min (only sensor noise left). The PI term now acts on a value that never changes.
+\end{itemize}
+\column{.48\textwidth}
+\footnotesize
+\begin{itemize}\setlength\itemsep{1mm}
+\item Only the slow altitude feedback is left, so each correction overshoots: pitch swings $-6^\circ \leftrightarrow +12^\circ$ (the $+12^\circ$ limit), climb rate $\pm$5\,000\,ft/min, height $\pm$650\,ft, period $\approx$ 40\,s.
+\item The code $z_t$ sees the VS channel go quiet and the attitude channels swing: CUSUM crosses $h$ at 190.8\,s.
+\end{itemize}
+\end{columns}
+\end{frame}
+
+\begin{frame}{FlightGear showcase: a stuck vertical-speed sensor (PC1732)}
+\centering
+\includegraphics[width=\linewidth,height=.62\textheight,keepaspectratio]{fg_showcase_PC1732.png}\par
+\footnotesize The autopilot loses its vertical-speed feedback (previous slide), so the aircraft starts porpoising (pitch $-6^\circ \to +12^\circ$, height $\pm$650\,ft). Fault at 124.0\,s, \textbf{alarm at 190.8\,s} (delay 66.8\,s). Video: \texttt{demo/showcase/PC1732/showcase.mp4}.
+\end{frame}
+
+\section{Limits, next steps, reproduce}
+
+\begin{frame}{Honest limits}
+\begin{columns}[T]
+\column{.5\textwidth}
+\begin{alertblock}{What is not solved}
+\begin{itemize}
+\item Test false-alarm rate 3--10\,\% across models (best: 6.4\,\%) vs the 5\,\% target -- only 140 normal flights per split, so the estimate is noisy.
+\item Detection is \textbf{not monotonic in $\lambda$}; MSE is.
+\item One seed per setting; CIs $\approx\pm8$ points.
+\item Validation-loss spikes when $\hat J_1<\epsilon$ (the $\max(\epsilon,\cdot)$ cliff).
+\end{itemize}
+\end{alertblock}
+\column{.47\textwidth}
+\begin{exampleblock}{Next steps}
+\begin{itemize}
+\item 3 seeds for the best settings ($d=8$, $\lambda\in\{0.25,0.8\}$).
+\item More normal flights for calibration (tighter false-alarm estimate).
+\item Finish the d = 64 fine-tunes that ran out of GPU memory.
+\item Target loss of effectiveness faults (look at commanded vs achieved surface).
+\end{itemize}
+\end{exampleblock}
+\end{columns}
+\end{frame}
+
+\begin{frame}[fragile]{Tutorial: reproduce everything}
+\scriptsize
+\begin{columns}[T]
+\column{.52\textwidth}
+\textbf{1. Data} (2.7\,GB, JSBSim 1.3.1)
+\begin{verbatim}
+cd code
+pip install -r requirements.txt
+python -m lab.qcd_pure --out <data dir>
+set QCD_DATA=<data dir>
+\end{verbatim}
+\textbf{2. Check the loss, then train} (GPU)
+\begin{verbatim}
+python qcd_spec/verify_loss.py
+python qcd_spec/spec_run.py --pipeline cae
+  --enc tf --q tf --k 8 --lam 0.8 --seed 0
+  --e0 10 --e1 10 --e2 30 --e3 10 --head mog
+  --mix 4 --rank 8 --enc-out bn --stable
+  --dropout 0.1 --wd 0.01 --sel sep --jcap 5
+  --j0term --bnmix
+\end{verbatim}
+\column{.46\textwidth}
+\textbf{3. Fine-tune $q$, calibrate}
+\begin{verbatim}
+python qcd_spec/finetune_q.py --src <json>
+  --ckpt <ckpt dir> --epochs 10 --keep last
+python qcd_spec/calib.py --stores <ckpt dir>
+  --out calib.json
+\end{verbatim}
+\textbf{4. Figures, slides, demo}
+\begin{verbatim}
+py presentation/make_slide_figs.py
+pdflatex presentation/main.tex
+py demo/make_demo_anim.py PC1874
+py demo/fg_replay.py PC1874
+\end{verbatim}
+All trained weights and per-step scores are in \texttt{weights/}: steps 3--4 run without a GPU.
+\end{columns}
+\end{frame}
+
+{\setbeamercolor{background canvas}{bg=ink}\setbeamertemplate{footline}{}
+\begin{frame}
+\vfill\centering
+{\color{white}\Huge\bfseries Summary\par}\vspace{6mm}
+\setbeamercolor{normal text}{fg=white}\usebeamercolor[fg]{normal text}\begin{minipage}{.8\textwidth}\color{white}\large
+\begin{itemize}\setlength\itemsep{2mm}
+\item 297 channels $\to$ \textbf{8 numbers} per step.
+\item The loss with both separation terms, the BatchNorm fix and a $q$ fine-tune give \textbf{77.9\,\%} detection vs 70.7\,\% uncompressed, median delay 41\,s.
+\item MSE rises monotonically with $\lambda$; both $\E_0[s]<0$ and $\E_1[s]>0$ hold on test flights.
+\end{itemize}
+\end{minipage}
+\vfill
+{\color{white!60}Questions?}
+\vfill
+\end{frame}}
+
+\end{document}
