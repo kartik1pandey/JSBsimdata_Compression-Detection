@@ -32,3 +32,51 @@ set QCD_DATA=path\to\qcd_pure
 python qcd_spec\spec_run.py --pipeline cae --enc tf --q tf --k 8 --lam 0.1 --head mog --enc-out linear --seed 0
 python qcd_spec\report_full.py
 ```
+
+### Progress up to 2026-12-09
+
+Main pipeline: a transformer encoder compresses 297 channels to d = 8 or 64 numbers, a conv decoder reconstructs
+them, and two causal-transformer mixture-of-Gaussians densities q0/q1 give the score s_t = log q1 − log q0. A CUSUM
+on s_t raises the alarm. The threshold h is calibrated on 140 validation normal flights (α = 0.05, Algorithms 1–4,
+`qcd_spec/calib.py`). False alarms are checked on 140 test normal flights and detection on 140 test fault flights.
+
+What was fixed, in order:
+
+1. **BatchNorm shortcut** (`--bnmix`, test: `bn_check.py`): normal and fault batches were encoded separately, so
+   the BatchNorm statistics leaked the class. They are now encoded in one batch.
+2. **Supervisor loss** with the J1 and J0 terms (`--j0term`), plus a per-flight J soft cap (`--jcap 5`).
+3. **q fine-tune** (`finetune_q.py` → `finetune_q2.py`): encoder and decoder are frozen, so MSE does not change.
+   q0/q1 are retrained with the NLL plus a hinge on each flight's mean score, and F2 adds a hinge on each normal
+   flight's worst 50 s window. The kept epoch is the one with the best validation detection rate; the old rule
+   kept epoch −1.
+4. **Three seeds** per setting (`srv4.py`, `srv5.py`, `srv6.py`) to separate real effects from training noise.
+
+Results for d = 8, F2 fine-tune, mean ± sd over 3 seeds (`qcd_spec/results/SEEDS_20261209.md`, figures in
+`qcd_spec/docs/figs/seeds/` and `tradeoff/`):
+
+| λ | MSE | Detection % | Median delay (s) | Test false alarms % |
+|---|---|---|---|---|
+| 0.1 | 0.128 | 60.5 ± 5.0 | 26.2 | 3.1 |
+| 0.35 | 0.163 | 71.7 ± 11.3 | 27.8 | 3.3 |
+| 0.65 | 0.243 | 73.6 ± 5.1 | 34.4 | 5.0 |
+| 0.8 | 0.301 | 74.0 ± 4.9 | 26.0 | 6.4 |
+| 1 | 0.344 | 66.9 ± 2.4 | 32.3 | 7.4 |
+| uncompressed (297 ch., 1 seed) | – | 70.7 | 39.5 | 2.9 |
+
+MSE rises steadily with λ. Detection rises to about λ 0.35, stays flat at about 72–74 % up to 0.8, then falls. With
+140 test flights the 95 % interval is about ±8 points, so smaller zig-zags are noise.
+
+Known issues:
+- A few turning or gusty normal flights set h.
+- The validation loss jumps whenever validation J1 ≤ 0, because the log barrier hits its cap.
+
+See `presentation/progress_20261209/` (deck and figures) and `qcd_spec/results/SUMMARY_20261126.md`.
+
+| Path | What it is |
+|---|---|
+| `qcd_spec/finetune_q2.py`, `diagnose.py` | fine-tune with validation-DR epoch choice and window hinge; per-model threshold diagnostics |
+| `qcd_spec/make_seed_table.py`, `make_seed_figs.py`, `make_tradeoff.py` | seed table, λ plots, delay-vs-MSE trade-off |
+| `qcd_spec/results/{j0bm,regbm,j0ln,j0}_grid/`, `ft_*/`, `ft2_j0bm/`, `calib/` | run JSONs (metrics, config, per-epoch log) and calibrations |
+| `presentation/qcd_20261130/` | 35-slide Beamer deck (2026-11-30) |
+| `presentation/progress_20261209/` | progress deck (PPTX/PDF), built by `build_deck.js` from `make_progress_figs.py` figures |
+| `demo/` | flight replay animation, narrated video builder, FlightGear 3-D replay/showcase scripts (videos not tracked) |
