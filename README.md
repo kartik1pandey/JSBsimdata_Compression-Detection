@@ -33,6 +33,20 @@ python qcd_spec\spec_run.py --pipeline cae --enc tf --q tf --k 8 --lam 0.1 --hea
 python qcd_spec\report_full.py
 ```
 
+### Progress up to 2026-12-23 (current best: see `qcd_spec/REPRODUCE.md`)
+
+New since 2026-12-09:
+
+- **10q**: q0/q1 take 10 steps per encoder step in S2 (`--inner 10`), instead of 3.
+- **Training runs until the loss settles**, using one of two stop rules:
+  - plateau (`--plateau 15 --pl-cuts 0`, driver `srv10.py`);
+  - trend (`--trend-min 150`, `runpod_job.sh`).
+- **Full 3-seed λ sweep**: 10 λ values × {10q, baseline} = 60 runs, each followed by the F2 fine-tune.
+  - Table: `qcd_spec/results/SETTLED_20261219.md`.
+  - Figures: `qcd_spec/docs/figs/settled_final/` and `deck_final/`.
+- **Best result**: 10q at λ = 0.5 detects 81.9 ± 4.7 % of faults (3 seeds), with median delay 25 s, MSE 0.204 and test FAR 7.1 %. The uncompressed reference detects 70.7 %.
+- **Also tried and kept for the record**: learning-rate pairs and other fixes (`results/alpha`, `results/fixes`, `KEY_FIXES_20261216.md`).
+
 ### Progress up to 2026-12-09
 
 Main pipeline: a transformer encoder compresses 297 channels to d = 8 or 64 numbers, a conv decoder reconstructs
