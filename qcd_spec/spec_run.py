@@ -49,8 +49,8 @@ def meta(role):
     return dict(np.load(DATA / f'{role}_meta.npz'))
 
 
-def batch(x, rng, n=B):
-    idx = np.sort(rng.choice(len(x), n, replace=False))
+def batch(x, rng, n=None):
+    idx = np.sort(rng.choice(len(x), n or B, replace=False))
     return torch.from_numpy(np.ascontiguousarray(x[idx])).to(DEV)
 
 
@@ -190,17 +190,32 @@ def train(a, P, s2, log):
         return
     j_ema = j0_ema = None
     st = getattr(a, 'stable', False)
+    pl = getattr(a, 'plateau', 0)                             # --plateau P (2026-12-16): train S2 until the loss settles
+    pl_best, pl_wait, pl_cuts, pl_scale = None, 0, 0, 1.0     # constant lr; val_loss (full lambda) not better by tol
+    a.e2_run = a.e2                                           # for P epochs -> lr x0.3; after 3 cuts + plateau -> stop
+    tr_min = getattr(a, 'trend_min', 0)                       # --trend-min N (2026-12-18): constant lr, at least N S2
+    t_s2 = time.time()                                        # epochs, then stop when the W-epoch linear trend of the
+                                                              # train loss AND the val loss is no longer falling
     n2, k2, best = a.e2 * it, 0, None
+    al = getattr(a, 'alpha', 1.0)                             # two-timescale S2: lr(q) / lr(f,g) = alpha
+    c_fg, c_q = (1.0 / al, 1.0) if getattr(a, 'alpha_on', 'q') == 'f' else (1.0, al)
+    if getattr(a, 'lr_fg2', None) is not None:                # absolute S2 learning rates (2026-12-15)
+        c_fg = a.lr_fg2 / a.lr
+    if getattr(a, 'lr_q2', None) is not None:
+        c_q = a.lr_q2 / a.lr
+    for opt, c in ((P.opt_fg, c_fg), (P.opt_q, c_q)):
+        for gr in opt.param_groups:
+            gr['lr'] = a.lr * c
     for ep in range(a.e2):                                    # stage 2: alternate
         lam = a.lam * min(1.0, (ep + 1) / N_WARM)
         P.set_floor(batch(x0, rng), batch(x1, rng))
         rec = dict(D=[], T=[], H=[], J=[], Jraw=[], J1=[], J0=[], loss=[], L0=[], L1=[], gn_fg=[], gn_q=[])
         for _ in range(it):
-            if st:                                            # --stable: cosine decay a.lr -> 0.05 a.lr over S2
+            if st and not pl and not tr_min:                  # --stable: cosine decay a.lr -> 0.05 a.lr over S2
                 f_lr = a.lr * (0.05 + 0.95 * 0.5 * (1 + math.cos(math.pi * k2 / n2)))
-                for opt in (P.opt_fg, P.opt_q):
+                for opt, c in ((P.opt_fg, c_fg), (P.opt_q, c_q)):
                     for gr in opt.param_groups:
-                        gr['lr'] = f_lr
+                        gr['lr'] = f_lr * c
                 k2 += 1
             for _ in range(N_INNER):
                 l0v, l1v, gq = P.q_step(batch(x0, rng), batch(x1, rng))
@@ -267,7 +282,7 @@ def train(a, P, s2, log):
                 TRACE.setdefault('s2_J', []).append(jv)
                 TRACE.setdefault('s2_J_ema', []).append(j_ema)
         ep_log('s2', ep, lam=lam, j_ema=j_ema, **{k: float(np.mean(v)) if v else None for k, v in rec.items()},
-               **monitor(P), lr_fg=P.opt_fg.param_groups[0]['lr'])
+               **monitor(P), lr_fg=P.opt_fg.param_groups[0]['lr'], lr_q=P.opt_q.param_groups[0]['lr'])
         # --stable: keep the S2 epoch with the lowest validation objective at the full lambda (validation only)
         # --sel sep: keep the epoch whose WORST separation on validation is best, min(val_J, val_J0):
         # q1 > q0 on abnormal AND q0 > q1 on normal flights (Algorithm 1 needs the second)
@@ -276,6 +291,43 @@ def train(a, P, s2, log):
         if st and ep >= N_WARM - 1 and (best is None or crit < best[0]):
             best = (crit, ep, {n: {k: v.detach().clone() for k, v in getattr(P, n).state_dict().items()}
                                               for n in ('f', 'g', 'q0', 'q1')})
+        if tr_min:
+            hrs = (time.time() - t_s2) / 3600
+            if ep + 1 >= tr_min:
+                W = a.trend_w
+                tl = [r['loss'] for r in log if r.get('stage') == 's2'][-W:]
+                vl = [r['val_loss'] for r in log if r.get('stage') == 's2'][-W:]
+                st_t = float(np.polyfit(np.arange(W), tl, 1)[0]) * 10     # change per 10 epochs
+                st_v = float(np.polyfit(np.arange(W), vl, 1)[0]) * 10
+                log[-1].update(trend_train=st_t, trend_val=st_v)
+                if st_t > -a.trend_tol and st_v > -a.trend_tol:
+                    a.e2_run = ep + 1
+                    log.append(dict(stage='s2_settled', epoch=ep, trend_train=st_t, trend_val=st_v, hours=hrs))
+                    print('s2 settled at epoch', ep, 'trend train', round(st_t, 4), 'val', round(st_v, 4), flush=True)
+                    break
+            if a.s2_hours and hrs >= a.s2_hours:
+                a.e2_run = ep + 1
+                log.append(dict(stage='s2_time_limit', epoch=ep, hours=hrs))
+                print('s2 time limit at epoch', ep, flush=True)
+                break
+        if pl and ep >= N_WARM - 1:                           # lambda at its target from here on
+            v = log[-1]['val_loss']
+            if pl_best is None or v < pl_best - a.pl_tol:
+                pl_best, pl_wait = v, 0
+            else:
+                pl_wait += 1
+            if pl_wait >= pl and ep + 1 >= a.e2_min:
+                if pl_cuts >= a.pl_cuts:
+                    a.e2_run = ep + 1
+                    log.append(dict(stage='s2_settled', epoch=ep, best_val_loss=pl_best, lr_scale=pl_scale))
+                    print('s2 settled at epoch', ep, flush=True)
+                    break
+                pl_cuts, pl_scale, pl_wait = pl_cuts + 1, pl_scale * 0.3, 0
+                for opt, c in ((P.opt_fg, c_fg), (P.opt_q, c_q)):
+                    for gr in opt.param_groups:
+                        gr['lr'] = a.lr * c * pl_scale
+                log.append(dict(stage='s2_lr_cut', epoch=ep, lr_scale=pl_scale, best_val_loss=pl_best))
+                print('s2 plateau at epoch', ep, '-> lr x', round(pl_scale, 4), flush=True)
     if best is not None:
         for n, sd in best[2].items():
             getattr(P, n).load_state_dict(sd)
@@ -468,6 +520,7 @@ def evaluate(P, s2):
 
 
 def main():
+    global EPS, N_INNER, N_WARM, B
     ap = argparse.ArgumentParser()
     ap.add_argument('--pipeline', choices=('raw', 'cae'), required=True)
     ap.add_argument('--enc', default='tf')
@@ -499,7 +552,32 @@ def main():
     ap.add_argument('--sel', default='loss', choices=('loss', 'sep'), help='S2 epoch kept with --stable: lowest '
                     'val objective, or best min(val_J, val_J0)')
     ap.add_argument('--d', type=int, default=64, help='hidden width of encoder and q0/q1 backbones')
+    ap.add_argument('--alpha', type=float, default=1.0, help='two-timescale S2 (2026-12-15): lr(q0,q1) / lr(f,g) '
+                    '= alpha (1 = same rate, the spec; tag suffix _a{alpha}{q|f})')
+    ap.add_argument('--alpha-on', default='q', choices=('q', 'f'), help='q: lr(q) = alpha lr, lr(f,g) = lr; '
+                    'f: lr(f,g) = lr / alpha, lr(q) = lr (same ratio, smaller absolute steps)')
+    ap.add_argument('--lr-fg2', type=float, default=None, help='absolute S2 lr of encoder f + decoder g '
+                    '(overrides --alpha; tag suffix _lrf{..}q{..})')
+    ap.add_argument('--lr-q2', type=float, default=None, help='absolute S2 lr of q0, q1')
+    ap.add_argument('--eps', type=float, default=EPS, help='floor of the log barrier T = -log max(eps, J) and of its '
+                    'gradient denominator (2026-12-15; tag _eps{..})')
+    ap.add_argument('--inner', type=int, default=N_INNER, help='q0/q1 steps per encoder step in S2 (tag _in{..})')
+    ap.add_argument('--warm', type=int, default=N_WARM, help='S2 epochs of the lambda ramp (tag _wm{..})')
+    ap.add_argument('--plateau', type=int, default=0, help='>0: S2 runs until val_loss (full lambda) has not improved '
+                    'by --pl-tol for P epochs, then lr x0.3; stop after 3 cuts + another plateau; --e2 = max epochs '
+                    '(2026-12-16; tag _pl{P})')
+    ap.add_argument('--pl-tol', type=float, default=0.01)
+    ap.add_argument('--trend-min', type=int, default=0, help='>0: constant S2 lr, at least N epochs, then stop when the '
+                    '--trend-w epoch linear trend of train AND val loss is > -tol per 10 epochs; --e2 = max (tag _tm{N})')
+    ap.add_argument('--trend-w', type=int, default=30)
+    ap.add_argument('--trend-tol', type=float, default=0.01)
+    ap.add_argument('--s2-hours', type=float, default=0.0, help='wall-clock limit of S2 (0 = none); S3, eval still run')
+    ap.add_argument('--pl-cuts', type=int, default=3, help='lr cuts (x0.3) before stopping; 0 = never cut: constant lr, '
+                    'stop when the loss stops falling on its own (tag c{..} when != 3)')
+    ap.add_argument('--e2-min', type=int, default=30, help='with --plateau: never stop S2 before this many epochs')
+    ap.add_argument('--batch', type=int, default=B, help='flights per class per minibatch (tag _bs{..})')
     a = ap.parse_args()
+    EPS, N_INNER, N_WARM, B = a.eps, a.inner, a.warm, a.batch
     tag = (f'raw_q{a.q}_s{a.seed}' if a.pipeline == 'raw'
            else f'cae_e{a.enc}_q{a.q}_k{a.k}_lam{a.lam:g}_s{a.seed}' + ('' if a.dec == 'conv' else f'_d{a.dec}'))
     tag += ('' if a.head == 'gauss' else f'_hmog{a.mix}r{a.rank}') + \
@@ -507,6 +585,15 @@ def main():
         (f'_jc{a.jcap:g}' if a.jcap > 0 else '') + ('_st' if a.stable else '') + ('_js' if a.jsym else '') + \
         ('_j0' if a.j0term else '') + ('_bm' if a.bnmix else '') + (f'_do{a.dropout:g}' if a.dropout else '') + (f'_wd{a.wd:g}' if a.wd else '') + \
         ('_sep2' if a.sel == 'sep' else '')  # sep2: S2 and S3 selection (sep = S2 only, 2026-11-22 run 1)
+    if a.lr_fg2 is not None or a.lr_q2 is not None:
+        tag += f'_lrf{a.lr_fg2 or a.lr:g}q{a.lr_q2 or a.lr:g}'
+    else:
+        tag += f'_a{a.alpha:g}{a.alpha_on}' if a.alpha != 1 else ''
+    tag += (f'_eps{a.eps:g}' if a.eps != 1e-3 else '') + (f'_in{a.inner}' if a.inner != 3 else '') + \
+        (f'_wm{a.warm}' if a.warm != 5 else '') + (f'_bs{a.batch}' if a.batch != 8 else '') + \
+        (f'_e2{a.e2}' if a.e2 > 30 and not a.plateau and not a.trend_min else '') + \
+        (f'_tm{a.trend_min}m{a.e2}' if a.trend_min else '') + (f'_pl{a.plateau}' + (f'c{a.pl_cuts}' if a.pl_cuts != 3 else '') + (f'm{a.e2}' if a.e2 != 150 else '')
+         if a.plateau else '')
     a.tag = tag
     import models as _M
     _M.DROPOUT = a.dropout                              # before any model is built
@@ -543,7 +630,8 @@ def main():
                   arch={n: str(v) for n, v in mods.items()},
                   hyper=dict(lr=a.lr, optimizer='Adam', batch_per_class=B, inner_q_steps=N_INNER,
                              warm_epochs=N_WARM, eta=ETA, ema_beta=EMA_BETA, t0=T0, alpha=ALPHA, grad_clip=1.0,
-                             epochs=dict(s0=a.e0, s1=a.e1, s2=a.e2, s3=a.e3),
+                             epochs=dict(s0=a.e0, s1=a.e1, s2=getattr(a, 'e2_run', a.e2), s3=a.e3),
+                             s2_max=a.e2, plateau=a.plateau, pl_tol=a.pl_tol, pl_cuts=a.pl_cuts, trend_min=a.trend_min, trend_w=a.trend_w, trend_tol=a.trend_tol, s2_hours=a.s2_hours, e2_min=a.e2_min,
                              iters_per_epoch=len(mm('train_normal')) // B,
                              final_q_lr='cosine decay to 0 in the last fit stage',
                              device=torch.cuda.get_device_name(0)),
