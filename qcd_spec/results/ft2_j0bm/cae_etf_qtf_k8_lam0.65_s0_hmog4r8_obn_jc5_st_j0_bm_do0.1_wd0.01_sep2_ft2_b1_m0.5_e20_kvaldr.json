@@ -199,8 +199,8 @@
  "tag": "cae_etf_qtf_k8_lam0.65_s0_hmog4r8_obn_jc5_st_j0_bm_do0.1_wd0.01_sep2_ft2_b1_m0.5_e20_kvaldr",
  "src": "cae_etf_qtf_k8_lam0.65_s0_hmog4r8_obn_jc5_st_j0_bm_do0.1_wd0.01_sep2",
  "ft": {
-  "src": "/home/kritikpandey/qcd/code_sup/results/j0bm_grid/cae_etf_qtf_k8_lam0.65_s0_hmog4r8_obn_jc5_st_j0_bm_do0.1_wd0.01_sep2.json",
-  "ckpt": "/home/kritikpandey/qcd/ckpt_j0bm",
+  "src": "~/qcd/code_sup/results/j0bm_grid/cae_etf_qtf_k8_lam0.65_s0_hmog4r8_obn_jc5_st_j0_bm_do0.1_wd0.01_sep2.json",
+  "ckpt": "~/qcd/ckpt_j0bm",
   "beta": 1.0,
   "margin": 0.5,
   "epochs": 20,
